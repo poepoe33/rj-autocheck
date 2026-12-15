@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RJ-AutoCheck — Shop 2011c 消防合規自動檢核與管網樹狀分析 v11</title>
+  <title>RJ-AutoCheck — Shop 2011c 消防合規自動檢核與管網樹狀分析 v12</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <style>
     * { box-sizing: border-box; }
@@ -36,7 +36,7 @@
         </svg>
       </div>
       <div class="min-w-0">
-        <div class="text-xs sm:text-sm font-semibold text-slate-100 truncate">RJ-AutoCheck · Shop 2011c 消防合規與管網樹狀分析 v11</div>
+        <div class="text-xs sm:text-sm font-semibold text-slate-100 truncate">RJ-AutoCheck · Shop 2011c 消防合規與管網樹狀分析 v12</div>
         <div class="text-[11px] text-slate-400 truncate hidden sm:block">純算法直/弧雙線牆識別 · 1:99.92 真實比例尺 · 可調面積合規 (≤12m²) · 進水主管樹狀圖</div>
       </div>
     </div>
@@ -222,7 +222,11 @@
             面積：<span class="mono text-slate-200">max(上,下) × max(左,右)</span>（遇牆距離 <span class="mono text-sky-300">×2</span>）；<br/>
             間距：檢查與最近相鄰灑水頭之直線距離（受「同層比對」控制）。
           </div>
-          <label class="flex items-center justify-between pt-1.5 border-t border-slate-700/60 cursor-pointer text-[11px]">
+          <label class="flex items-center justify-between pt-1.5 border-t border-slate-700/60 cursor-pointer text-[11px]" title="將相鄰灑水頭延伸出水平/垂直參考線，取交點距離計算保護面積（適用於交錯排列噴頭）">
+            <span class="text-cyan-300 font-medium">延伸相鄰水平/垂直線計算面積</span>
+            <input type="checkbox" id="chkExtendedLines" checked class="accent-cyan-400 rounded" />
+          </label>
+          <label class="flex items-center justify-between pt-1 cursor-pointer text-[11px]">
             <span class="text-amber-300">圖面標示全部異常噴頭警示圈</span>
             <input type="checkbox" id="chkShowAllViolations" checked class="accent-rose-500 rounded" />
           </label>
@@ -358,6 +362,7 @@
       },
       rules: {
         sameLayerOnly: true,
+        extendedLines: true,
         maxArea: 12.0,
         minSS: 1.8,
         showAllViolations: true,
@@ -535,13 +540,67 @@
     // For each direction k in {up, down, left, right}:
     //   eff_k = (hit is wall) ? dist_k * 2 : dist_k
     // area = max(eff_up, eff_down) * max(eff_left, eff_right) <= maxArea
+    const WALL_SEGS = [];
+    for (const w of RAW_DATA.walls) {
+      for (let i = 0; i < w.pts.length - 2; i += 2) {
+        WALL_SEGS.push([w.pts[i], w.pts[i + 1], w.pts[i + 2], w.pts[i + 3]]);
+      }
+    }
+    function ccw(ax, ay, bx, by, cx, cy) {
+      return (cy - ay) * (bx - ax) > (by - ay) * (cx - ax);
+    }
+    function segCrossesWall(x1, y1, x2, y2) {
+      for (let i = 0; i < WALL_SEGS.length; i++) {
+        const [wx1, wy1, wx2, wy2] = WALL_SEGS[i];
+        if ((ccw(x1, y1, wx1, wy1, wx2, wy2) !== ccw(x2, y2, wx1, wy1, wx2, wy2)) &&
+            (ccw(x1, y1, x2, y2, wx1, wy1) !== ccw(x1, y1, x2, y2, wx2, wy2))) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     function evaluateSprinkler(s) {
       const dirsRaw = (state.rules.sameLayerOnly ? s.dirs_same : s.dirs_any) || {};
       const dirLabels = { up: '上', down: '下', left: '左', right: '右' };
       const dirs = {};
 
       for (const dkey of ['up', 'down', 'left', 'right']) {
-        const hit = dirsRaw[dkey];
+        let hit = dirsRaw[dkey] ? { ...dirsRaw[dkey] } : null;
+
+        // Optional: extend horizontal/vertical lines from adjacent sprinklers (staggered row projection)
+        if (state.rules.extendedLines) {
+          let bestD = hit ? hit.d : 999.0;
+          let bestLat = 999.0;
+          for (const o of SPRINKLERS) {
+            if (o.id === s.id) continue;
+            if (state.rules.sameLayerOnly && o.layer !== s.layer) continue;
+            if (dkey === 'up' || dkey === 'down') {
+              const dy = dkey === 'up' ? (s.y - o.y) : (o.y - s.y);
+              const dx = Math.abs(o.x - s.x);
+              if (dy >= 0.35 && dx <= 3.8 && (dy < bestD - 0.02 || (Math.abs(dy - bestD) <= 0.02 && dx < bestLat))) {
+                const tx = s.x, ty = o.y;
+                if (!segCrossesWall(s.x, s.y, tx, ty) && !segCrossesWall(tx, ty, o.x, o.y)) {
+                  bestD = dy;
+                  bestLat = dx;
+                  hit = { kind: 'sprinkler', id: o.id, d: dy, tx, ty, rx: o.x, ry: o.y, extended: dx > 0.35 };
+                }
+              }
+            } else {
+              const dx = dkey === 'left' ? (s.x - o.x) : (o.x - s.x);
+              const dy = Math.abs(o.y - s.y);
+              if (dx >= 0.35 && dy <= 3.8 && (dx < bestD - 0.02 || (Math.abs(dx - bestD) <= 0.02 && dy < bestLat))) {
+                const tx = o.x, ty = s.y;
+                if (!segCrossesWall(s.x, s.y, tx, ty) && !segCrossesWall(tx, ty, o.x, o.y)) {
+                  bestD = dx;
+                  bestLat = dy;
+                  hit = { kind: 'sprinkler', id: o.id, d: dx, tx, ty, rx: o.x, ry: o.y, extended: dy > 0.35 };
+                }
+              }
+            }
+          }
+        }
+
         if (!hit) { dirs[dkey] = null; continue; }
         const dist = hit.d * state.scaleMult;
         const eff = hit.kind === 'wall' ? dist * 2 : dist;
@@ -1005,9 +1064,27 @@
           const isWall = h.kind === 'wall';
           const isGoverning = (dkey === ev.svDir || dkey === ev.shDir);
           const col = !ev.pass && isGoverning ? '#f43f5e' : (isWall ? '#38bdf8' : '#34d399');
+          if (h.extended && h.rx !== undefined && h.ry !== undefined) {
+            const [stx, sty] = worldToScreen(h.tx, h.ty);
+            const [srx, sry] = worldToScreen(h.rx, h.ry);
+            ctx.save();
+            ctx.beginPath();
+            ctx.moveTo(stx, sty);
+            ctx.lineTo(srx, sry);
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+            ctx.lineWidth = 1.8;
+            ctx.setLineDash([5, 4]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.arc(stx, sty, 3.5, 0, Math.PI * 2);
+            ctx.fillStyle = '#38bdf8';
+            ctx.fill();
+            ctx.restore();
+          }
           const lbl = isWall
             ? `${h.dirLabel} 牆 ${h.dist.toFixed(2)}m (×2=${h.eff.toFixed(2)})`
-            : `${h.dirLabel} ${h.id} ${h.dist.toFixed(2)}m`;
+            : (h.extended ? `${h.dirLabel} 延伸(${h.id}) ${h.dist.toFixed(2)}m` : `${h.dirLabel} ${h.id} ${h.dist.toFixed(2)}m`);
           drawDimLine(s.x, s.y, h.tx, h.ty, lbl, col, isWall, isGoverning);
         }
         if (!ev.ssPass && ev.nb) {
@@ -1629,12 +1706,14 @@
       state.rules.maxArea = (isFinite(valArea) && valArea > 0) ? valArea : 12.0;
       state.rules.minSS = (isFinite(valMinSS) && valMinSS >= 0) ? valMinSS : 1.8;
       state.rules.sameLayerOnly = document.getElementById('chkSameLayerOnly').checked;
+      state.rules.extendedLines = document.getElementById('chkExtendedLines').checked;
       state.rules.showAllViolations = document.getElementById('chkShowAllViolations').checked;
       renderCompliancePanel(); renderInspector(); render();
     };
     document.getElementById('inpMaxArea').addEventListener('input', onRuleChange);
     document.getElementById('inpMinSS').addEventListener('input', onRuleChange);
     document.getElementById('chkSameLayerOnly').addEventListener('change', onRuleChange);
+    document.getElementById('chkExtendedLines').addEventListener('change', onRuleChange);
     document.getElementById('chkShowAllViolations').addEventListener('change', onRuleChange);
 
     document.getElementById('btnFilterAllSp').addEventListener('click', () => {
@@ -1680,7 +1759,7 @@
         const blob = new Blob([jsonText], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
-        a.href = url; a.download = 'rj_autocheck_shop2011c_v11.json';
+        a.href = url; a.download = 'rj_autocheck_shop2011c_v12.json';
         document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
         showToast('已下載 v6 結構化 JSON（含弧形牆、面積檢核與管網樹狀圖）');
       } catch (_) {
