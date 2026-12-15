@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RJ-AutoCheck — Shop 2011c 消防合規自動檢核與管網樹狀分析 v9</title>
+  <title>RJ-AutoCheck — Shop 2011c 消防合規自動檢核與管網樹狀分析 v10</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <style>
     * { box-sizing: border-box; }
@@ -36,7 +36,7 @@
         </svg>
       </div>
       <div class="min-w-0">
-        <div class="text-xs sm:text-sm font-semibold text-slate-100 truncate">RJ-AutoCheck · Shop 2011c 消防合規與管網樹狀分析 v9</div>
+        <div class="text-xs sm:text-sm font-semibold text-slate-100 truncate">RJ-AutoCheck · Shop 2011c 消防合規與管網樹狀分析 v10</div>
         <div class="text-[11px] text-slate-400 truncate hidden sm:block">純算法直/弧雙線牆識別 · 1:99.92 真實比例尺 · 可調面積合規 (≤12m²) · 進水主管樹狀圖</div>
       </div>
     </div>
@@ -401,8 +401,9 @@
       }
     }
 
-    // Compute physically oriented upstream -> downstream flow segments for every pipe in hydraulic_tree
+    // Compute physically oriented upstream -> downstream flow segments & upstream ancestor paths
     const TREE_FLOW_SEGS = {};
+    const TREE_ANCESTORS = {};
     function closestPointOnSeg(px, py, x1, y1, x2, y2) {
       const dx = x2 - x1, dy = y2 - y1, l2 = dx * dx + dy * dy;
       if (l2 < 1e-12) return [x1, y1];
@@ -435,7 +436,8 @@
       }
       return best;
     }
-    function buildFlowOrientation(node, parentPts) {
+    function buildFlowOrientation(node, parentPts, ancestors = []) {
+      TREE_ANCESTORS[node.id] = ancestors;
       const p = PIPE_BY_ID[node.id];
       if (!p) return;
       const [x1, y1, x2, y2] = p.pts;
@@ -460,7 +462,8 @@
         segs.push([jx, jy, x2, y2]);
       }
       TREE_FLOW_SEGS[node.id] = segs;
-      for (const ch of (node.children || [])) buildFlowOrientation(ch, p.pts);
+      const nextAnc = [...ancestors, node.id];
+      for (const ch of (node.children || [])) buildFlowOrientation(ch, p.pts, nextAnc);
     }
     if (RAW_DATA.hydraulic_tree) buildFlowOrientation(RAW_DATA.hydraulic_tree, null);
 
@@ -814,8 +817,9 @@
         ctx.restore();
       }
 
-      // Subtree highlight sets
+      // Subtree + full upstream ancestor highlight sets
       const treePipeSet = state.selectedTreeNode ? new Set(state.selectedTreeNode.sub_pipes || []) : null;
+      const ancestorPipeSet = state.selectedTreeNode ? new Set(TREE_ANCESTORS[state.selectedTreeNode.id] || []) : null;
       const treeSpSet = state.selectedTreeNode ? new Set(state.selectedTreeNode.sub_sp_ids || []) : null;
 
       // Armover stubs
@@ -841,7 +845,9 @@
       ctx.lineCap = 'round'; ctx.lineJoin = 'round';
       for (const p of RAW_DATA.pipes) {
         if (!state.layers.pipes[p.dia]) continue;
-        const inTree = treePipeSet ? treePipeSet.has(p.id) : false;
+        const inDown = treePipeSet ? treePipeSet.has(p.id) : false;
+        const inUp = ancestorPipeSet ? ancestorPipeSet.has(p.id) : false;
+        const inTree = inDown || inUp;
         const dimmed = (state.activePipeFilter && state.activePipeFilter !== p.dia) || (treePipeSet && !inTree);
         const style = PIPE_STYLES[p.dia] || { color: '#ef4444', width: 2.5 };
         const isSel = (state.selected && state.selected.kind === 'pipe' && state.selected.item.id === p.id) ||
@@ -865,41 +871,46 @@
       }
       ctx.restore();
 
-      // Animated Water-Flow Overlay for Selected Hydraulic Tree Subtree
+      // Animated Water-Flow Overlay: Full Upstream Supply Path (Amber) + Selected & Downstream Subtree (Cyan/Yellow)
       if (treePipeSet && state.selectedTreeNode) {
+        const allAnimPipes = [...(TREE_ANCESTORS[state.selectedTreeNode.id] || []), ...treePipeSet];
         ctx.save();
         ctx.lineCap = 'round';
-        for (const pid of treePipeSet) {
+        for (const pid of allAnimPipes) {
           const p = PIPE_BY_ID[pid];
           if (!p || !state.layers.pipes[p.dia]) continue;
           const dirSegs = TREE_FLOW_SEGS[pid] || [p.pts];
-          const isRoot = pid === state.selectedTreeNode.id;
+          const isSelected = pid === state.selectedTreeNode.id;
+          const isUpstream = ancestorPipeSet && ancestorPipeSet.has(pid);
+          const strokeCol = isUpstream ? '#fbbf24' : (isSelected ? '#fef08a' : '#7dd3fc');
+          const glowCol = isUpstream ? '#f59e0b' : (isSelected ? '#facc15' : '#38bdf8');
+          const arrowCol = isUpstream ? '#fef3c7' : (isSelected ? '#fef08a' : '#e0f2fe');
+          const lw = isUpstream ? 3.2 : (isSelected ? 3.4 : 2.2);
+
           for (const seg of dirSegs) {
             const [sx1, sy1] = worldToScreen(seg[0], seg[1]);
             const [sx2, sy2] = worldToScreen(seg[2], seg[3]);
             const segPx = Math.hypot(sx2 - sx1, sy2 - sy1);
             if (segPx < 3) continue;
 
-            // Glowing animated flow dashes moving from (sx1,sy1) -> (sx2,sy2)
             ctx.beginPath();
             ctx.moveTo(sx1, sy1);
             ctx.lineTo(sx2, sy2);
-            ctx.strokeStyle = isRoot ? '#fef08a' : '#7dd3fc';
-            ctx.lineWidth = isRoot ? 3.2 : 2.2;
-            ctx.shadowColor = isRoot ? '#facc15' : '#38bdf8';
-            ctx.shadowBlur = 8;
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = lw;
+            ctx.shadowColor = glowCol;
+            ctx.shadowBlur = 9;
             ctx.setLineDash([8, 20]);
             ctx.lineDashOffset = -flowPhase;
             ctx.stroke();
             ctx.setLineDash([]);
             ctx.shadowBlur = 0;
 
-            // Animated directional chevron arrows gliding along longer pipes
             if (segPx >= 26) {
               const ang = Math.atan2(sy2 - sy1, sx2 - sx1);
               const spacing = 42;
               const offset = (flowPhase * 1.5) % spacing;
-              ctx.fillStyle = isRoot ? '#fef08a' : '#e0f2fe';
+              ctx.fillStyle = arrowCol;
               for (let d = offset; d < segPx - 6; d += spacing) {
                 if (d < 8) continue;
                 const t = d / segPx;
@@ -1072,8 +1083,11 @@
         const chips = (item.sprinklers || []).map(sid =>
           `<button data-jump-sym="${sid}" class="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 hover:bg-rose-500/35 mono text-[10px]">${sid}</button>`
         ).join(' ');
+        const ancList = (state.selectedTreeNode && state.selectedTreeNode.id === item.id) ? (TREE_ANCESTORS[item.id] || []) : [];
+        const routeStr = ancList.length ? `${ancList.join(' → ')} → ${item.id}` : `${item.id} (主進水口)`;
         const treeInfo = (state.selectedTreeNode && state.selectedTreeNode.id === item.id)
-          ? `<div class="text-[11px] text-cyan-300">下游累計：<span class="mono font-bold">${state.selectedTreeNode.total_sp} 個灑水頭</span>（涵蓋 ${state.selectedTreeNode.sub_pipes.length} 段管）</div>`
+          ? `<div class="text-[10.5px] text-amber-300 leading-snug">上級供水路徑：<span class="mono">${routeStr}</span></div>
+             <div class="text-[11px] text-cyan-300">下游累計：<span class="mono font-bold">${state.selectedTreeNode.total_sp} 個灑水頭</span>（涵蓋 ${state.selectedTreeNode.sub_pipes.length} 段管）</div>`
           : '';
         box.innerHTML = `
           <div class="flex items-center justify-between">
@@ -1331,8 +1345,8 @@
           state.selectedTreeNode = (state.selectedTreeNode && state.selectedTreeNode.id === node.id) ? null : node;
           const p = PIPE_BY_ID[node.id];
           if (state.selectedTreeNode && p) {
-            // Ensure all pipes in the subtree are visible when clicked
-            for (const spid of (state.selectedTreeNode.sub_pipes || [])) {
+            // Ensure all upstream ancestor pipes AND downstream subtree pipes are visible
+            for (const spid of [...(TREE_ANCESTORS[state.selectedTreeNode.id] || []), ...(state.selectedTreeNode.sub_pipes || [])]) {
               const sp = PIPE_BY_ID[spid];
               if (sp) state.layers.pipes[sp.dia] = true;
             }
@@ -1618,7 +1632,7 @@
         const blob = new Blob([jsonText], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
-        a.href = url; a.download = 'rj_autocheck_shop2011c_v9.json';
+        a.href = url; a.download = 'rj_autocheck_shop2011c_v10.json';
         document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
         showToast('已下載 v6 結構化 JSON（含弧形牆、面積檢核與管網樹狀圖）');
       } catch (_) {
