@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RJ-AutoCheck — Shop 2011c 消防合規自動檢核與管網樹狀分析 v7</title>
+  <title>RJ-AutoCheck — Shop 2011c 消防合規自動檢核與管網樹狀分析 v8</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <style>
     * { box-sizing: border-box; }
@@ -36,7 +36,7 @@
         </svg>
       </div>
       <div class="min-w-0">
-        <div class="text-xs sm:text-sm font-semibold text-slate-100 truncate">RJ-AutoCheck · Shop 2011c 消防合規與管網樹狀分析 v7</div>
+        <div class="text-xs sm:text-sm font-semibold text-slate-100 truncate">RJ-AutoCheck · Shop 2011c 消防合規與管網樹狀分析 v8</div>
         <div class="text-[11px] text-slate-400 truncate hidden sm:block">純算法直/弧雙線牆識別 · 1:99.92 真實比例尺 · 可調面積合規 (≤12m²) · 進水主管樹狀圖</div>
       </div>
     </div>
@@ -150,7 +150,13 @@
         <section>
           <div class="flex items-center justify-between mb-1.5">
             <h2 class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">消防管徑 BOM (點擊高亮)</h2>
-            <button id="btnResetPipeFilter" class="text-[11px] text-slate-400 hover:text-sky-300 hidden">顯示全部</button>
+            <div class="flex items-center gap-2">
+              <button id="btnResetPipeFilter" class="text-[11px] text-sky-400 hover:text-sky-300 hidden">取消高亮</button>
+              <label class="flex items-center gap-1 text-[11px] text-slate-400 cursor-pointer">
+                <input type="checkbox" id="chkAllPipes" checked class="accent-sky-400 rounded" />
+                <span>全開</span>
+              </label>
+            </div>
           </div>
           <div id="pipeBomList" class="space-y-1"></div>
         </section>
@@ -380,6 +386,88 @@
       state.expandedTreeIds.add(RAW_DATA.hydraulic_tree.id);
       for (const ch of (RAW_DATA.hydraulic_tree.children || [])) {
         if (ch.total_sp > 0) state.expandedTreeIds.add(ch.id);
+      }
+    }
+
+    // Compute physically oriented upstream -> downstream flow segments for every pipe in hydraulic_tree
+    const TREE_FLOW_SEGS = {};
+    function closestPointOnSeg(px, py, x1, y1, x2, y2) {
+      const dx = x2 - x1, dy = y2 - y1, l2 = dx * dx + dy * dy;
+      if (l2 < 1e-12) return [x1, y1];
+      const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / l2));
+      return [x1 + t * dx, y1 + t * dy];
+    }
+    function segSegClosestOnB(a, b) {
+      // Check crossing first
+      const [x1, y1, x2, y2] = a, [x3, y3, x4, y4] = b;
+      const denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+      if (Math.abs(denom) > 1e-9) {
+        const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / denom;
+        const u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / denom;
+        if (t >= -0.05 && t <= 1.05 && u >= -0.05 && u <= 1.05) {
+          const uc = Math.max(0, Math.min(1, u));
+          return [x3 + uc * (x4 - x3), y3 + uc * (y4 - y3)];
+        }
+      }
+      // Fallback: closest among endpoint projections
+      const cands = [
+        [x1, y1, ...closestPointOnSeg(x1, y1, x3, y3, x4, y4)],
+        [x2, y2, ...closestPointOnSeg(x2, y2, x3, y3, x4, y4)],
+        [...closestPointOnSeg(x3, y3, x1, y1, x2, y2), x3, y3],
+        [...closestPointOnSeg(x4, y4, x1, y1, x2, y2), x4, y4]
+      ];
+      let best = [x3, y3], bestD = Infinity;
+      for (const [ax, ay, bx, by] of cands) {
+        const d = Math.hypot(ax - bx, ay - by);
+        if (d < bestD) { bestD = d; best = [bx, by]; }
+      }
+      return best;
+    }
+    function buildFlowOrientation(node, parentPts) {
+      const p = PIPE_BY_ID[node.id];
+      if (!p) return;
+      const [x1, y1, x2, y2] = p.pts;
+      let jx = x1, jy = y1;
+      if (parentPts) {
+        [jx, jy] = segSegClosestOnB(parentPts, p.pts);
+      } else {
+        // Root pipe: start flow from fire_hose_inlet or closest end to drawing edge
+        const inlet = RAW_DATA.symbols.find(s => s.type === 'fire_hose_inlet');
+        if (inlet) [jx, jy] = closestPointOnSeg(inlet.x, inlet.y, x1, y1, x2, y2);
+      }
+      const d1 = Math.hypot(jx - x1, jy - y1);
+      const d2 = Math.hypot(jx - x2, jy - y2);
+      const segs = [];
+      if (d1 <= 0.12) {
+        segs.push([x1, y1, x2, y2]);
+      } else if (d2 <= 0.12) {
+        segs.push([x2, y2, x1, y1]);
+      } else {
+        // T-junction in the middle: water splits outward to both ends!
+        segs.push([jx, jy, x1, y1]);
+        segs.push([jx, jy, x2, y2]);
+      }
+      TREE_FLOW_SEGS[node.id] = segs;
+      for (const ch of (node.children || [])) buildFlowOrientation(ch, p.pts);
+    }
+    if (RAW_DATA.hydraulic_tree) buildFlowOrientation(RAW_DATA.hydraulic_tree, null);
+
+    let flowAnimId = null;
+    let flowPhase = 0;
+    function syncFlowAnim() {
+      if (state.selectedTreeNode) {
+        if (!flowAnimId) {
+          const tick = (ts) => {
+            if (!state.selectedTreeNode) { flowAnimId = null; return; }
+            flowPhase = (ts * 0.04) % 28;
+            render();
+            flowAnimId = requestAnimationFrame(tick);
+          };
+          flowAnimId = requestAnimationFrame(tick);
+        }
+      } else if (flowAnimId) {
+        cancelAnimationFrame(flowAnimId);
+        flowAnimId = null;
       }
     }
 
@@ -756,6 +844,64 @@
       }
       ctx.restore();
 
+      // Animated Water-Flow Overlay for Selected Hydraulic Tree Subtree
+      if (treePipeSet && state.selectedTreeNode) {
+        ctx.save();
+        ctx.lineCap = 'round';
+        for (const pid of treePipeSet) {
+          const p = PIPE_BY_ID[pid];
+          if (!p || !state.layers.pipes[p.dia]) continue;
+          const dirSegs = TREE_FLOW_SEGS[pid] || [p.pts];
+          const isRoot = pid === state.selectedTreeNode.id;
+          for (const seg of dirSegs) {
+            const [sx1, sy1] = worldToScreen(seg[0], seg[1]);
+            const [sx2, sy2] = worldToScreen(seg[2], seg[3]);
+            const segPx = Math.hypot(sx2 - sx1, sy2 - sy1);
+            if (segPx < 3) continue;
+
+            // Glowing animated flow dashes moving from (sx1,sy1) -> (sx2,sy2)
+            ctx.beginPath();
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy2);
+            ctx.strokeStyle = isRoot ? '#fef08a' : '#7dd3fc';
+            ctx.lineWidth = isRoot ? 3.2 : 2.2;
+            ctx.shadowColor = isRoot ? '#facc15' : '#38bdf8';
+            ctx.shadowBlur = 8;
+            ctx.setLineDash([8, 20]);
+            ctx.lineDashOffset = -flowPhase;
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.shadowBlur = 0;
+
+            // Animated directional chevron arrows gliding along longer pipes
+            if (segPx >= 26) {
+              const ang = Math.atan2(sy2 - sy1, sx2 - sx1);
+              const spacing = 42;
+              const offset = (flowPhase * 1.5) % spacing;
+              ctx.fillStyle = isRoot ? '#fef08a' : '#e0f2fe';
+              for (let d = offset; d < segPx - 6; d += spacing) {
+                if (d < 8) continue;
+                const t = d / segPx;
+                const ax = sx1 + (sx2 - sx1) * t;
+                const ay = sy1 + (sy2 - sy1) * t;
+                ctx.save();
+                ctx.translate(ax, ay);
+                ctx.rotate(ang);
+                ctx.beginPath();
+                ctx.moveTo(5.5, 0);
+                ctx.lineTo(-3.5, -3.5);
+                ctx.lineTo(-1.5, 0);
+                ctx.lineTo(-3.5, 3.5);
+                ctx.closePath();
+                ctx.fill();
+                ctx.restore();
+              }
+            }
+          }
+        }
+        ctx.restore();
+      }
+
       // Optional Pipe Sprinkler Count Badges
       if (state.layers.pipeBadges) {
         ctx.save();
@@ -917,7 +1063,7 @@
         box.querySelectorAll('[data-jump-sym]').forEach(btn => {
           btn.addEventListener('click', () => {
             const sym = SYM_BY_ID[btn.dataset.jumpSym];
-            if (sym) { state.selectedTreeNode = null; state.selected = { kind: 'symbol', item: sym }; renderInspector(); focusWorldPoint(sym.x, sym.y); }
+            if (sym) { state.selectedTreeNode = null; syncFlowAnim(); state.selected = { kind: 'symbol', item: sym }; renderInspector(); focusWorldPoint(sym.x, sym.y); }
           });
         });
       } else if (kind === 'symbol' && item.type.includes('sprinkler')) {
@@ -960,7 +1106,7 @@
         const jumpBtn = document.getElementById('btnJumpHostPipe');
         if (jumpBtn && item.pipe_id && PIPE_BY_ID[item.pipe_id]) {
           jumpBtn.addEventListener('click', () => {
-            state.selectedTreeNode = null;
+            state.selectedTreeNode = null; syncFlowAnim();
             state.selected = { kind: 'pipe', item: PIPE_BY_ID[item.pipe_id] };
             renderInspector(); render();
           });
@@ -1037,7 +1183,7 @@
         `;
         row.addEventListener('click', (e) => {
           if (e.target.classList.contains('pipe-chk')) return;
-          state.selectedTreeNode = null;
+          state.selectedTreeNode = null; syncFlowAnim();
           state.activePipeFilter = state.activePipeFilter === dia ? null : dia;
           document.getElementById('btnResetPipeFilter').classList.toggle('hidden', !state.activePipeFilter);
           renderBom(); render();
@@ -1049,6 +1195,14 @@
         containerEl.appendChild(row);
       }
       document.getElementById('kpiPipeLen').textContent = `${totalLen.toFixed(1)}m`;
+      const chkAll = document.getElementById('chkAllPipes');
+      if (chkAll) {
+        const vals = dias.filter(d => RAW_DATA.summary.pipes_by_dia[d]).map(d => !!state.layers.pipes[d]);
+        const allOn = vals.every(Boolean);
+        const anyOn = vals.some(Boolean);
+        chkAll.checked = allOn;
+        chkAll.indeterminate = !allOn && anyOn;
+      }
     }
 
     function renderCompliancePanel() {
@@ -1083,7 +1237,7 @@
           <span class="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${ev.pass ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}">${ev.pass ? 'PASS' : '超標'}</span>
         `;
         row.addEventListener('click', () => {
-          state.selectedTreeNode = null;
+          state.selectedTreeNode = null; syncFlowAnim();
           state.selected = { kind: 'symbol', item: s };
           renderInspector();
           renderCompliancePanel();
@@ -1144,11 +1298,18 @@
           state.selectedTreeNode = (state.selectedTreeNode && state.selectedTreeNode.id === node.id) ? null : node;
           const p = PIPE_BY_ID[node.id];
           if (state.selectedTreeNode && p) {
+            // Ensure all pipes in the subtree are visible when clicked
+            for (const spid of (state.selectedTreeNode.sub_pipes || [])) {
+              const sp = PIPE_BY_ID[spid];
+              if (sp) state.layers.pipes[sp.dia] = true;
+            }
+            renderBom();
             state.selected = { kind: 'pipe', item: p };
             focusWorldPoint((p.pts[0] + p.pts[2]) / 2, (p.pts[1] + p.pts[3]) / 2);
           } else {
             render();
           }
+          syncFlowAnim();
           renderInspector();
           renderHydraulicTree();
         });
@@ -1185,7 +1346,7 @@
           <span class="shrink-0 px-1.5 py-0.5 rounded mono text-[10px] font-semibold ${p.sp_cnt ? 'bg-amber-500/20 text-amber-300' : 'bg-slate-800 text-slate-500'}">${p.sp_cnt} 頭</span>
         `;
         row.addEventListener('click', () => {
-          state.selectedTreeNode = null;
+          state.selectedTreeNode = null; syncFlowAnim();
           state.selected = { kind: 'pipe', item: p };
           renderInspector();
           renderPipeSprinklerList();
@@ -1302,7 +1463,7 @@
         const rect = canvas.getBoundingClientRect();
         const [wx, wy] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
         if (state.mode === 'inspect') {
-          state.selectedTreeNode = null;
+          state.selectedTreeNode = null; syncFlowAnim();
           state.selected = hitTest(wx, wy);
           renderInspector();
           if (state.activeTab === 'check') renderCompliancePanel();
@@ -1326,7 +1487,7 @@
     document.getElementById('tabBtnPipes').addEventListener('click', () => setActiveTab('pipes'));
 
     document.getElementById('btnClearTreeHighlight').addEventListener('click', () => {
-      state.selectedTreeNode = null;
+      state.selectedTreeNode = null; syncFlowAnim();
       renderHydraulicTree(); renderInspector(); render();
     });
 
@@ -1356,6 +1517,11 @@
     document.getElementById('chkPipeBadges').addEventListener('change', (e) => { state.layers.pipeBadges = e.target.checked; render(); });
     document.getElementById('chkAnnotations').addEventListener('change', (e) => { state.layers.annotations = e.target.checked; render(); });
     document.getElementById('chkSymbols').addEventListener('change', (e) => { state.layers.symbols = e.target.checked; render(); });
+    document.getElementById('chkAllPipes').addEventListener('change', (e) => {
+      const on = e.target.checked;
+      for (const dia of Object.keys(state.layers.pipes)) state.layers.pipes[dia] = on;
+      renderBom(); render();
+    });
 
     document.getElementById('btnResetPipeFilter').addEventListener('click', () => {
       state.activePipeFilter = null; document.getElementById('btnResetPipeFilter').classList.add('hidden'); renderBom(); render();
@@ -1416,7 +1582,7 @@
         const blob = new Blob([jsonText], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
-        a.href = url; a.download = 'rj_autocheck_shop2011c_v7.json';
+        a.href = url; a.download = 'rj_autocheck_shop2011c_v8.json';
         document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
         showToast('已下載 v6 結構化 JSON（含弧形牆、面積檢核與管網樹狀圖）');
       } catch (_) {
